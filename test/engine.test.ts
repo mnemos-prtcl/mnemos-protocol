@@ -88,9 +88,9 @@ test("policy file is validated before it is saved", () => {
 });
 
 // Simulates the proxy having seen the model propose this exact call.
-function proposed(session: string, args: any) {
+function proposed(session: string, args: any, tool = "pay_invoice") {
   const llm = append({ kind: "llm_call", session });
-  gw.indexToolUse(session, "pay_invoice", args, llm.entry.action_id);
+  gw.indexToolUse(session, tool, args, llm.entry.action_id);
 }
 
 test("routine call runs on its own and leaves an execution receipt", () => {
@@ -154,4 +154,73 @@ test("mock model follows the injected memory, and dropping it changes the decisi
   const b = mockRespond(dropMemories(body, ["m3"])).content.find((x: any) => x.type === "tool_use");
   assert.equal(b.input.account, "1234567890");
   assert.deepEqual(mockRespond(body), mockRespond(structuredClone(body))); // deterministic
+});
+
+// ---- declared tools (tools: in policy.yaml) ----
+const { writeFileSync, readFileSync } = await import("node:fs");
+const { createServer } = await import("node:http");
+const { createHmac } = await import("node:crypto");
+const withTools = (yaml: string) => writeFileSync(process.env.MNEMOS_POLICY!, readFileSync("policy.yaml", "utf8") + "\n" + yaml);
+
+test("tool declarations are validated with plain errors", () => {
+  const base = readFileSync("policy.yaml", "utf8");
+  assert.throws(() => parsePolicy(base + "\ntools:\n  pay_invoice:\n    description: x\n    args: { a: string }\n"), /built in/);
+  assert.throws(() => parsePolicy(base + "\ntools:\n  send_email:\n    description: x\n    args: { to: text }\n"), /string, number, integer or boolean/);
+  assert.throws(() => parsePolicy(base + "\ntools:\n  send_email:\n    description: x\n    args: { to: string }\n    rules:\n      - when: cc ends_with \"@x.com\"\n        tier: high\n"), /not one of this tool's args/);
+  assert.throws(() => parsePolicy(base + "\ntools:\n  send_email:\n    description: x\n    args: { to: string }\n    execute: { webhook: \"http://evil.example/hook\" }\n"), /https/);
+  const p = parsePolicy(base + "\ntools:\n  swap:\n    description: Swap tokens.\n    args: { amount: number, to_token: string }\n    rules:\n      - when: amount >= 100\n        tier: critical\n        reason: Big swap.\n");
+  assert.deepEqual(p.tools.swap.rules[0], { arg: "amount", op: ">=", value: 100, tier: "critical", reason: "Big swap." });
+});
+
+test("a declared routine tool is recorded and executed; a rule holds a risky call for approval", async () => {
+  withTools(`tools:
+  send_email:
+    description: Send an email.
+    args: { to: string, subject: string, body: string }
+    rules:
+      - when: to not_ends_with "@mycompany.com"
+        tier: high
+        reason: The email leaves the company.
+`);
+  assert.ok(gw.toolList().some((t: any) => t.name === "send_email"));
+  const inside = { to: "ana@mycompany.com", subject: "hi", body: "x" };
+  proposed("t1", inside, "send_email");
+  const r: any = await gw.runTool("t1", "send_email", inside);
+  assert.equal(r.status, "executed");
+  assert.equal(r.result.recorded, true);
+  const outside = { to: "someone@gmail.com", subject: "hi", body: "x" };
+  proposed("t1", outside, "send_email");
+  const h: any = await gw.runTool("t1", "send_email", outside);
+  assert.equal(h.status, "pending_approval");
+  assert.deepEqual(h.reasons, ["The email leaves the company."]);
+  await assert.rejects(gw.executeGeneric(h.action_id, null), /needs an approval/);
+  await assert.rejects(gw.runTool("t1", "send_email", { to: "a@b.c" }), /needs subject/);
+  await assert.rejects(gw.runTool("t1", "send_email", { ...inside, extra: 1 }), /no arg "extra"/);
+  assert.equal(verifyChain().ok, true);
+});
+
+test("approving a declared tool calls its webhook once, signed with the webhook secret", async () => {
+  const got: any[] = [];
+  const srv = createServer((req, res) => { let b = ""; req.on("data", (c) => (b += c)); req.on("end", () => { got.push({ sig: req.headers["x-mnemos-signature"], body: b }); res.end(JSON.stringify({ sent: true })); }); });
+  await new Promise<void>((ok) => srv.listen(0, "127.0.0.1", () => ok()));
+  const port = (srv.address() as any).port;
+  withTools(`tools:
+  wire_usdc:
+    description: Send USDC.
+    args: { to: string, amount: number }
+    tier: high
+    execute: { webhook: "http://127.0.0.1:${port}/hook" }
+`);
+  const a = { to: "0xabc", amount: 5 };
+  proposed("t2", a, "wire_usdc");
+  const h: any = await gw.runTool("t2", "wire_usdc", a);
+  assert.equal(h.status, "pending_approval");
+  const out: any = await gw.decideAndRun(h.approval_id, "approved", { credential_id: null, assertion: null });
+  assert.deepEqual(out.result, { sent: true });
+  assert.equal(got.length, 1);
+  const secret = readFileSync(join(dir, "webhook.secret"), "utf8").trim();
+  assert.equal(got[0].sig, createHmac("sha256", secret).update(got[0].body).digest("hex"));
+  await assert.rejects(gw.executeGeneric(h.action_id, h.approval_id), /already executed/);
+  srv.close();
+  writeFileSync(process.env.MNEMOS_POLICY!, readFileSync("policy.yaml", "utf8"));
 });

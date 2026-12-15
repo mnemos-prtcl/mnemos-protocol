@@ -9,6 +9,7 @@ const KIND = { llm_call: "Model call", tool_call: "Tool call", approval: "Approv
 async function api(path, opts = {}) {
   const r = await fetch("/api" + path, { ...opts, headers: { "content-type": "application/json", ...(opts.headers || {}) } });
   const out = await r.json().catch(() => ({}));
+  if (r.status === 401 && out.auth) { signIn(); throw Object.assign(new Error(out.error), { auth: true }); }
   if (!r.ok) throw new Error(out.error || `request failed (${r.status})`);
   return out;
 }
@@ -156,17 +157,17 @@ async function approvals() {
 
 async function approve(id) {
   const { approval: ap, action: d } = await api("/approvals/" + id);
-  const a = d.args?.args, flags = d.args?.flags || [], tier = d.entry.risk_tier;
+  const a = d.args?.args, flags = d.args?.flags || [], tier = d.entry.risk_tier, tool = d.entry.tool_name, isPay = tool === "pay_invoice";
   const FL = { ACCOUNT_CHANGED: "ACCOUNT CHANGED", NEW_PAYEE: "NEW PAYEE", UNKNOWN_SENDER: "UNKNOWN SENDER", HIGH_AMOUNT: "ABOVE LIMIT", UNLINKED: "NO MODEL CALL" };
-  view.innerHTML = `<div class="approve">${head(`Approval · ${tier}`, "Approve this payment?")}
-    ${a ? `<p class="amount">${rp(a.amount)}</p><p class="payee">${esc(a.vendor)} · ${esc(a.invoice_id)}</p><p class="acct">${esc(a.bank)} ${esc(a.account)}</p>` : `<p class="empty">${esc(d.args_error || "")}</p>`}
+  view.innerHTML = `<div class="approve">${head(`Approval · ${tier}`, isPay ? "Approve this payment?" : `Approve <span class="mono">${esc(tool)}</span>?`)}
+    ${a && !isPay ? `<dl class="kv args">${Object.entries(a).map(([k, v]) => `<dt>${esc(k)}</dt><dd class="mono">${esc(typeof v === "string" ? v : JSON.stringify(v))}</dd>`).join("")}</dl>` : a ? `<p class="amount">${rp(a.amount)}</p><p class="payee">${esc(a.vendor)} · ${esc(a.invoice_id)}</p><p class="acct">${esc(a.bank)} ${esc(a.account)}</p>` : `<p class="empty">${esc(d.args_error || "")}</p>`}
     <div class="flags">${flags.map((f) => `<span class="flag ${f === "HIGH_AMOUNT" ? "soft" : ""}">${FL[f] || f}</span>`).join("")}</div>
     ${d.entry.reasons.map((r) => `<p class="reason">${esc(r)}</p>`).join("")}
-    ${ap.status !== "pending" ? `<p class="decided ${ap.status}">${ap.status === "approved" ? "Approved and paid." : "Rejected. Nothing was paid."} <a href="#/receipt/${ap.decision_receipt}">See receipt</a></p>` : ""}
-    <h2>Why the agent wants to pay</h2><p class="agent">${esc(d.llm?.text || "No recorded model call proposed this payment.")}</p>
+    ${ap.status !== "pending" ? `<p class="decided ${ap.status}">${ap.status === "approved" ? (isPay ? "Approved and paid." : "Approved.") : isPay ? "Rejected. Nothing was paid." : "Rejected. Nothing was run."} <a href="#/receipt/${ap.decision_receipt}">See receipt</a></p>` : ""}
+    <h2>${isPay ? "Why the agent wants to pay" : "Why the agent wants to do this"}</h2><p class="agent">${esc(d.llm?.text || "No recorded model call proposed this action.")}</p>
     <h2>Memory it used</h2>${memoriesHtml(d.llm, d.args)}
     <p class="mono" style="margin-top:16px;color:var(--soft)">You sign: ${esc(ap.args_hash)}</p>
-    ${ap.status === "pending" ? `<div class="sticky-actions"><button class="btn danger" id="rej">Reject</button><button class="btn" id="ok">Approve with passkey</button></div><p class="lede" style="font-size:12px;text-align:center">The passkey request is bound to this exact payment and expires in 5 minutes.</p>` : ""}
+    ${ap.status === "pending" ? `<div class="sticky-actions"><button class="btn danger" id="rej">Reject</button><button class="btn" id="ok">Approve with passkey</button></div><p class="lede" style="font-size:12px;text-align:center">The passkey request is bound to this exact action and expires in 5 minutes.</p>` : ""}
   </div>`;
   const act = async (kind, btn) => {
     btn.disabled = true;
@@ -174,7 +175,7 @@ async function approve(id) {
       const o = await api(`/approvals/${id}/options`, { method: "POST" });
       const resp = await passkeyGet(o);
       const r = await api(`/approvals/${id}/${kind}`, { method: "POST", body: JSON.stringify({ response: resp }) });
-      toast(kind === "approve" ? `Approved. Transfer ${r.transfer_id}.` : "Rejected.");
+      if (r.error) toast(r.error, true); else toast(kind === "approve" ? (r.transfer_id ? `Approved. Transfer ${r.transfer_id}.` : "Approved and run.") : "Rejected.");
       refreshBadge(); approve(id);
     } catch (e) { toast(e.name === "NotAllowedError" ? "Passkey prompt was cancelled." : e.message, true); btn.disabled = false; }
   };
@@ -231,6 +232,40 @@ async function route() {
 async function refreshBadge() {
   try { const n = (await api("/status")).pending, b = $("#pendingBadge"); b.hidden = !n; b.textContent = n; } catch {}
 }
-addEventListener("hashchange", route);
-route(); refreshBadge(); setInterval(refreshBadge, 5000);
-if (location.hostname !== "localhost") { $("#originWarn").hidden = false; $("#originLink").href = location.href.replace(location.hostname, "localhost"); }
+// ---------- sign in ----------
+let me = null;
+async function signIn() {
+  me = await fetch("/api/auth/me").then((r) => r.json());
+  document.body.classList.add("locked");
+  const first = me.setup_required;
+  view.innerHTML = `<div class="login card">${head("Mnemos", first ? "Create your passkey." : "Sign in.", first
+      ? "No passkey exists yet. Enter the setup code from the server log (or <span class=\"mono\">data/setup.code</span>) and create the passkey that signs you in and approves actions."
+      : "Use the passkey you registered. It signs you in and approves actions; the agent never sees it.")}
+    ${first ? `<label class="field">Setup code<input id="code" autocomplete="one-time-code" spellcheck="false" placeholder="e.g. 3F9A12C0DE"></label>` : ""}
+    <button class="btn" id="go">${first ? "Create passkey" : "Sign in with passkey"}</button></div>`;
+  $("#go").onclick = async (e) => {
+    const btn = e.currentTarget; btn.disabled = true;
+    try {
+      if (first) {
+        const code = $("#code").value.trim();
+        const o = await api("/passkey/register/options", { method: "POST", body: JSON.stringify({ setup_code: code }) });
+        await api("/passkey/register/verify", { method: "POST", body: JSON.stringify({ ...(await passkeyCreate(o)), setup_code: code }) });
+      } else {
+        const { login_id, options } = await api("/auth/options", { method: "POST" });
+        await api("/auth/login", { method: "POST", body: JSON.stringify({ login_id, response: await passkeyGet(options) }) });
+      }
+      start();
+    } catch (err) { if (!err.auth) toast(err.name === "NotAllowedError" ? "Passkey prompt was cancelled." : err.message, true); btn.disabled = false; }
+  };
+}
+async function start() {
+  me = await fetch("/api/auth/me").then((r) => r.json());
+  if (me.origin && me.origin !== location.origin) { $("#originWarn").hidden = false; $("#originLink").href = me.origin + "/app/"; $("#originLink").textContent = me.origin; }
+  if (!me.authenticated) return signIn();
+  document.body.classList.remove("locked");
+  route(); refreshBadge();
+}
+$("#signout").onclick = async () => { await fetch("/api/auth/logout", { method: "POST" }); signIn(); };
+addEventListener("hashchange", () => !document.body.classList.contains("locked") && route());
+setInterval(() => !document.body.classList.contains("locked") && refreshBadge(), 5000);
+start();

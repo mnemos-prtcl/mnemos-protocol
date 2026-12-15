@@ -1,5 +1,6 @@
 // Mnemos server: landing + dashboard, LLM proxy, tool gateway, approvals with passkeys, seals, verify, replay.
-// Listens on 127.0.0.1 only. The dashboard has no login: never expose this port to a network.
+// Listens on 127.0.0.1. The dashboard and its API need a passkey sign-in; /api/public/* is open and read-only.
+// Behind a public reverse proxy set MNEMOS_REQUIRE_TOKEN=1 so the model proxy also needs the gateway token.
 import { createServer } from "node:http";
 import { readFile, stat } from "node:fs/promises";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -8,7 +9,8 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { generateRegistrationOptions, verifyRegistrationResponse, generateAuthenticationOptions, verifyAuthenticationResponse } from "@simplewebauthn/server";
 import { db, DATA, getBlob, kvGet, kvSet, shredBlob } from "./store.ts";
 import { getEntry, listEntries, verifyChain } from "./recorder.ts";
-import { callTool, decide, getApproval, issueChallenge, consumeChallenge, listApprovals, openArgs, argsRef } from "./gateway.ts";
+import { runTool, decideAndRun, toolList, getApproval, issueChallenge, consumeChallenge, listApprovals, openArgs, argsRef } from "./gateway.ts";
+import { createSession, sessionFrom, endSession, sessionCookie, clearCookie, setupCode, setupCodeOk, passkeyCount, rateLimited } from "./auth.ts";
 import { policyText, savePolicy } from "./policy.ts";
 import { sealDue, retryAnchors, listSeals, sealerPubHex, PERIOD_SEC, anchorConfig, workspaceId } from "./sealer.ts";
 import { verifyReceipt, proofFor } from "./verifier.ts";
@@ -19,6 +21,9 @@ import { parseMemories } from "./memory.ts";
 const WEB = resolve(process.env.MNEMOS_WEB || join(PKG_ROOT, "web"));
 const RP_ID = process.env.RP_ID || "localhost";
 const ORIGIN = process.env.ORIGIN || `http://localhost:${PORT}`;
+const SECURE = ORIGIN.startsWith("https://");
+const REQUIRE_TOKEN = process.env.MNEMOS_REQUIRE_TOKEN === "1";
+const EXPLORER = process.env.MNEMOS_EXPLORER || "https://robinhoodchain.blockscout.com";
 const TYPES: Record<string, string> = { ".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".json": "application/json", ".md": "text/markdown; charset=utf-8", ".mp4": "video/mp4" };
 
 // Shared secret between the MCP server and this gateway (both read data/gateway.token).
@@ -27,6 +32,8 @@ if (!existsSync(TOKEN_FILE)) writeFileSync(TOKEN_FILE, randomBytes(24).toString(
 const GATEWAY_TOKEN = readFileSync(TOKEN_FILE, "utf8").trim();
 const tokenOk = (t: unknown) => typeof t === "string" && t.length === GATEWAY_TOKEN.length && timingSafeEqual(Buffer.from(t), Buffer.from(GATEWAY_TOKEN));
 
+// the client address: nginx on the same host passes the real one in x-real-ip
+const clientIp = (req: any) => { const r = req.socket.remoteAddress || ""; return (/^(::1|127\.|::ffff:127\.)/.test(r) && req.headers["x-real-ip"]) || r; };
 const json = (res: any, code: number, v: unknown) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(v)); };
 async function readBody(req: any, limit = 4_000_000): Promise<any> {
   let n = 0; const chunks: Buffer[] = [];
@@ -62,6 +69,7 @@ async function api(req: any, res: any, url: URL) {
   let mm: RegExpMatchArray | null;
 
   // ---- proxy + mock model ----
+  if ((p === "/v1/messages" || p === "/mock/v1/messages") && REQUIRE_TOKEN && !tokenOk(req.headers["x-mnemos-token"])) return json(res, 401, { error: "missing or wrong x-mnemos-token" });
   if (p === "/v1/messages" && m === "POST") return handleMessages(req, res, await readBody(req));
   if (p === "/mock/v1/messages" && m === "POST") {
     const body = await readBody(req), msg = mockRespond(body);
@@ -73,8 +81,58 @@ async function api(req: any, res: any, url: URL) {
   if ((mm = p.match(/^\/api\/tools\/(\w+)$/)) && m === "POST") {
     if (!tokenOk(req.headers["x-mnemos-token"])) return json(res, 401, { error: "missing or wrong gateway token" });
     const b = await readBody(req);
-    return json(res, 200, callTool(String(b.session || "default"), mm[1], b.args));
+    return json(res, 200, await runTool(String(b.session || "default"), mm[1], b.args));
   }
+  if (p === "/api/tools" && m === "GET" && (tokenOk(req.headers["x-mnemos-token"]) || sessionFrom(req))) return json(res, 200, toolList());
+
+  // ---- public, read-only: anyone can check the seals and verify a receipt id ----
+  if (p.startsWith("/api/public/")) {
+    if (m !== "GET") return json(res, 405, { error: "read only" });
+    if (rateLimited("pub:" + clientIp(req), 60)) return json(res, 429, { error: "too many requests, wait a minute" });
+    if (p === "/api/public/seals") {
+      const a = anchorConfig(), chain = verifyChain();
+      return json(res, 200, { pubkey: sealerPubHex(), period_sec: PERIOD_SEC, workspace_id: workspaceId, receipts: chain.count, chain_ok: chain.ok,
+        anchor: a ? { address: a.address, chain_id: a.chainId, explorer: EXPLORER } : null,
+        seals: listSeals().map((x: any) => ({ period_start: x.period_start, count: x.count, first_seq: x.first_seq, last_seq: x.last_seq, root: x.root, anchor_tx: x.anchor_tx || null, anchored: !!x.anchor_tx })) });
+    }
+    if ((mm = p.match(/^\/api\/public\/verify\/(act_\w+)$/))) {
+      const v = await verifyReceipt(mm[1]), pr = proofFor(mm[1]);
+      return json(res, 200, { ...v, sealed: pr?.seal ? { period_start: pr.seal.period_start, root: pr.seal.root, anchor_tx: pr.seal.anchor_tx || null } : null });
+    }
+    return json(res, 404, { error: "not found" });
+  }
+
+  // ---- sign in with a passkey ----
+  if (p === "/api/auth/me" && m === "GET") return json(res, 200, { authenticated: sessionFrom(req), has_passkey: passkeyCount() > 0, setup_required: passkeyCount() === 0, origin: ORIGIN, rp_id: RP_ID });
+  if (p === "/api/auth/options" && m === "POST") {
+    if (rateLimited("login:" + clientIp(req), 20)) return json(res, 429, { error: "too many attempts, wait a minute" });
+    const creds = db.prepare("SELECT id, transports FROM credentials").all() as any[];
+    if (!creds.length) return json(res, 409, { error: "No passkey yet. Use the setup code to create the first one." });
+    const o = await generateAuthenticationOptions({ rpID: RP_ID, userVerification: "required", allowCredentials: creds.map((c) => ({ id: c.id, transports: c.transports ? JSON.parse(c.transports) : undefined })) });
+    const lid = randomBytes(12).toString("hex");
+    kvSet("login:" + lid, JSON.stringify({ c: o.challenge, exp: Date.now() + 5 * 60_000 }));
+    return json(res, 200, { login_id: lid, options: o });
+  }
+  if (p === "/api/auth/login" && m === "POST") {
+    if (rateLimited("login:" + clientIp(req), 20)) return json(res, 429, { error: "too many attempts, wait a minute" });
+    const b = await readBody(req), key = "login:" + String(b.login_id || ""), ch = JSON.parse(kvGet(key) || "null");
+    db.prepare("DELETE FROM kv WHERE k=?").run(key);
+    if (!ch || Date.now() > ch.exp) return json(res, 400, { error: "sign-in request expired, try again" });
+    const cred = db.prepare("SELECT * FROM credentials WHERE id=?").get(b.response?.id) as any;
+    if (!cred) return json(res, 400, { error: "unknown passkey" });
+    const v = await verifyAuthenticationResponse({ response: b.response, expectedChallenge: ch.c, expectedOrigin: ORIGIN, expectedRPID: RP_ID, requireUserVerification: true, credential: { id: cred.id, publicKey: Buffer.from(cred.public_key, "base64url"), counter: cred.counter } });
+    if (!v.verified) return json(res, 400, { error: "passkey signature did not verify" });
+    db.prepare("UPDATE credentials SET counter=? WHERE id=?").run(v.authenticationInfo.newCounter, cred.id);
+    res.setHeader("set-cookie", sessionCookie(createSession(), SECURE));
+    return json(res, 200, { ok: true });
+  }
+  if (p === "/api/auth/logout" && m === "POST") { endSession(req); res.setHeader("set-cookie", clearCookie(SECURE)); return json(res, 200, { ok: true }); }
+
+  // ---- everything below is the owner's dashboard ----
+  const authed = sessionFrom(req);
+  const isReg = p === "/api/passkey/register/options" || p === "/api/passkey/register/verify";
+  if (!authed && !isReg) return json(res, 401, { error: "Sign in with your passkey.", auth: true });
+  if (authed && m !== "GET" && req.headers.origin && req.headers.origin !== ORIGIN) return json(res, 403, { error: "cross-site request refused" });
 
   // ---- receipts ----
   if (p === "/api/entries" && m === "GET") return json(res, 200, listEntries({ kind: url.searchParams.get("kind") || undefined, session: url.searchParams.get("session") || undefined }).map(summary));
@@ -107,12 +165,14 @@ async function api(req: any, res: any, url: URL) {
     const v = await verifyAuthenticationResponse({ response: b.response, expectedChallenge: expected, expectedOrigin: ORIGIN, expectedRPID: RP_ID, requireUserVerification: true, credential: { id: cred.id, publicKey: Buffer.from(cred.public_key, "base64url"), counter: cred.counter } });
     if (!v.verified) return json(res, 400, { error: "passkey signature did not verify" });
     db.prepare("UPDATE credentials SET counter=? WHERE id=?").run(v.authenticationInfo.newCounter, cred.id);
-    return json(res, 200, decide(mm[1], mm[2] === "approve" ? "approved" : "rejected", { credential_id: cred.id, assertion: b.response }));
+    return json(res, 200, await decideAndRun(mm[1], mm[2] === "approve" ? "approved" : "rejected", { credential_id: cred.id, assertion: b.response }));
   }
 
   // ---- passkeys ----
   if (p === "/api/passkey" && m === "GET") return json(res, 200, { count: (db.prepare("SELECT count(*) n FROM credentials").get() as any).n, rp_id: RP_ID, origin: ORIGIN });
   if (p === "/api/passkey/register/options" && m === "POST") {
+    if (rateLimited("reg:" + clientIp(req), 10)) return json(res, 429, { error: "too many attempts, wait a minute" });
+    if (!authed && !setupCodeOk((await readBody(req)).setup_code)) return json(res, 401, { error: passkeyCount() ? "Sign in to add another passkey." : "Wrong setup code. It is printed in the server log and kept in data/setup.code.", auth: true });
     const existing = db.prepare("SELECT id FROM credentials").all() as any[];
     const o = await generateRegistrationOptions({ rpName: "Mnemos", rpID: RP_ID, userName: "owner", userDisplayName: "Workspace owner", attestationType: "none", excludeCredentials: existing.map((c) => ({ id: c.id })), authenticatorSelection: { residentKey: "preferred", userVerification: "required" } });
     kvSet("reg_challenge", JSON.stringify({ c: o.challenge, exp: Date.now() + 5 * 60_000 }));
@@ -120,19 +180,23 @@ async function api(req: any, res: any, url: URL) {
   }
   if (p === "/api/passkey/register/verify" && m === "POST") {
     const b = await readBody(req), ch = JSON.parse(kvGet("reg_challenge") || "null");
+    if (!authed && !setupCodeOk(b.setup_code)) return json(res, 401, { error: "Wrong setup code.", auth: true });
     kvSet("reg_challenge", "null");
     if (!ch || Date.now() > ch.exp) return json(res, 400, { error: "registration challenge expired, try again" });
-    const v = await verifyRegistrationResponse({ response: b, expectedChallenge: ch.c, expectedOrigin: ORIGIN, expectedRPID: RP_ID, requireUserVerification: true });
+    const { setup_code: _sc, ...regResp } = b;
+    const v = await verifyRegistrationResponse({ response: regResp, expectedChallenge: ch.c, expectedOrigin: ORIGIN, expectedRPID: RP_ID, requireUserVerification: true });
     if (!v.verified || !v.registrationInfo) return json(res, 400, { error: "registration did not verify" });
     const c = v.registrationInfo.credential;
     db.prepare("INSERT INTO credentials(id,public_key,counter,transports,created) VALUES(?,?,?,?,?)").run(c.id, Buffer.from(c.publicKey).toString("base64url"), c.counter, JSON.stringify(c.transports || []), Date.now());
+    setupCode(); // the setup code stops working once a passkey exists
+    if (!authed) res.setHeader("set-cookie", sessionCookie(createSession(), SECURE));
     return json(res, 200, { ok: true });
   }
 
   // ---- policy, seals, ledger ----
   if (p === "/api/policy" && m === "GET") return json(res, 200, { text: policyText() });
   if (p === "/api/policy" && m === "PUT") { const b = await readBody(req); try { savePolicy(String(b.text)); return json(res, 200, { ok: true }); } catch (e: any) { return json(res, 400, { error: e.message }); } }
-  if (p === "/api/seals" || p === "/seals") return json(res, 200, { pubkey: sealerPubHex(), period_sec: PERIOD_SEC, workspace_id: workspaceId, anchor: anchorConfig() ? { address: anchorConfig()!.address, rpc: anchorConfig()!.rpc } : null, seals: listSeals() });
+  if (p === "/api/seals") return json(res, 200, { pubkey: sealerPubHex(), period_sec: PERIOD_SEC, workspace_id: workspaceId, anchor: anchorConfig() ? { address: anchorConfig()!.address, rpc: anchorConfig()!.rpc } : null, seals: listSeals() });
   if (p === "/api/seals/run" && m === "POST") return json(res, 200, { sealed: await sealDue(), anchored: await retryAnchors() });
   if (p === "/api/ledger") return json(res, 200, db.prepare("SELECT * FROM ledger ORDER BY id DESC LIMIT 200").all());
   if (p === "/api/vendors") return json(res, 200, db.prepare("SELECT * FROM vendors").all());
@@ -156,15 +220,17 @@ async function serveStatic(res: any, path: string) {
 createServer(async (req, res) => {
   const url = new URL(req.url || "/", "http://x");
   try {
-    if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/v1/") || url.pathname.startsWith("/mock/") || url.pathname === "/seals") return await api(req, res, url);
+    if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/v1/") || url.pathname.startsWith("/mock/")) return await api(req, res, url);
     return await serveStatic(res, url.pathname);
   } catch (e: any) {
     console.error(`[${req.method} ${url.pathname}]`, e.message);
     if (!res.headersSent) json(res, e.status || 400, { error: e.message });
     else res.end();
   }
-}).listen(PORT, "127.0.0.1", () => {
+}).listen(PORT, process.env.HOST || "127.0.0.1", () => {
   console.log(`Mnemos on ${ORIGIN}  (dashboard ${ORIGIN}/app/, proxy ${ORIGIN}/v1/messages)`);
+  const code = setupCode();
+  if (code) console.log(`No passkey yet. Open ${ORIGIN}/app/ and create one with setup code ${code}`);
   console.log(`seal period ${PERIOD_SEC}s, anchor ${anchorConfig() ? "on" : "off"}`);
 });
 

@@ -21,8 +21,9 @@
     <a href="#/policy">Policy</a>
     <a href="#/passkey">Passkey</a>
   </nav>
+  <button class="signout" id="signout" type="button">Sign out</button>
 </header>
-<div class="origin-warn" id="originWarn" hidden>Passkeys only work on <a id="originLink" href="#">localhost</a>. Open the dashboard there to approve.</div>
+<div class="origin-warn" id="originWarn" hidden>Passkeys only work on <a id="originLink" href="#">the server's own address</a>. Open the dashboard there to sign in and approve.</div>
 <main id="view" tabindex="-1"></main>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <script src="app.js" type="module"></script>

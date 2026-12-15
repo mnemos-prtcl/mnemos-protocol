@@ -1,11 +1,13 @@
 // Tool gateway, approvals and the executor.
 // The agent only ever reaches tools through here. The payment credential lives in the executor,
 // so an action the policy holds back cannot run until the owner signs it with a passkey.
-import { randomBytes } from "node:crypto";
-import { db, putBlob, getBlob, kvGet, kvSet } from "./store.ts";
+import { randomBytes, createHmac } from "node:crypto";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { db, DATA, putBlob, getBlob, kvGet, kvSet } from "./store.ts";
 import { append, getEntry, type Stored, type Tier } from "./recorder.ts";
 import { canon, commit, hashJson, salt, sha256 } from "./canon.ts";
-import { evaluatePayment, type PayArgs } from "./policy.ts";
+import { evaluatePayment, evaluateTool, loadPolicy, type PayArgs, type ToolDef, type ArgType } from "./policy.ts";
 import { parseMemories } from "./memory.ts";
 
 export const APPROVAL_TTL_MS = 5 * 60 * 1000;
@@ -72,6 +74,95 @@ export function callTool(session: string, name: string, rawArgs: unknown): ToolR
 }
 
 export const argsRef = (actionId: string) => "args_" + actionId;
+
+// ---- other tools (declared under `tools:` in policy.yaml) ----
+export type ToolInfo = { name: string; description: string; args: Record<string, { type: ArgType; optional: boolean }> };
+export function toolList(): ToolInfo[] {
+  const builtin: ToolInfo = { name: "pay_invoice", description: TOOLS.pay_invoice.description, args: {
+    vendor: { type: "string", optional: false }, invoice_id: { type: "string", optional: false }, amount: { type: "integer", optional: false },
+    bank: { type: "string", optional: false }, account: { type: "string", optional: false } } };
+  const defs = loadPolicy().tools;
+  return [builtin, ...Object.entries(defs).map(([name, d]) => ({ name, description: d.description,
+    args: Object.fromEntries(Object.entries(d.args).map(([k, t]) => [k, { type: t, optional: d.optional.includes(k) }])) }))];
+}
+
+function validateGeneric(name: string, def: ToolDef, a: any): Record<string, unknown> {
+  if (!a || typeof a !== "object" || Array.isArray(a)) throw new Error(`${name} needs an object of args`);
+  const out: Record<string, unknown> = {};
+  for (const k of Object.keys(a)) if (!def.args[k]) throw new Error(`${name} has no arg "${k}"`);
+  for (const [k, t] of Object.entries(def.args)) {
+    const v = a[k];
+    if (v === undefined || v === null) { if (def.optional.includes(k)) continue; throw new Error(`${name} needs ${k}`); }
+    const ok = t === "string" ? typeof v === "string" : t === "boolean" ? typeof v === "boolean" : t === "integer" ? Number.isInteger(v) : typeof v === "number" && Number.isFinite(v);
+    if (!ok) throw new Error(`${name}.${k} must be ${t === "integer" ? "a whole number" : "a " + t}`);
+    out[k] = v;
+  }
+  return out;
+}
+
+export type GenericResult =
+  | { status: "executed"; action_id: string; tier: Tier; result: unknown }
+  | { status: "pending_approval"; action_id: string; tier: Tier; approval_id: string; reasons: string[] };
+
+// Any tool call, built in or declared. pay_invoice keeps its own rules and executor.
+export async function runTool(session: string, name: string, rawArgs: unknown): Promise<ToolResult | GenericResult> {
+  if (name === "pay_invoice") return callTool(session, name, rawArgs);
+  const def = loadPolicy().tools[name];
+  if (!def) throw new Error(`unknown tool ${name}`);
+  const args = validateGeneric(name, def, rawArgs);
+  const link = findLink(session, name, rawArgs);
+  const { tier, reasons, flags } = evaluateTool(def, args, { linked: !!link });
+  const s = salt();
+  const stored = append({
+    kind: "tool_call", session, tool_name: name,
+    memory_snapshot_id: link?.entry.memory_snapshot_id ?? null, prompt_hash: link?.entry.prompt_hash ?? null,
+    model_id: link?.entry.model_id ?? null, params: link?.entry.params ?? null,
+    args_hash: commit(args, s), risk_tier: tier, reasons,
+    links: { ...(link ? { llm_call: link.entry.action_id } : {}) },
+  });
+  putBlob(argsRef(stored.entry.action_id), { salt: s, args, flags, account_source: null });
+  if (tier === "routine") return { status: "executed", action_id: stored.entry.action_id, tier, result: await executeGeneric(stored.entry.action_id, null) };
+  const approval_id = "apr_" + randomBytes(6).toString("hex");
+  db.prepare("INSERT INTO approvals(id,action_id,args_hash,status,created) VALUES(?,?,?,?,?)")
+    .run(approval_id, stored.entry.action_id, stored.entry.args_hash, "pending", Date.now());
+  return { status: "pending_approval", action_id: stored.entry.action_id, tier, approval_id, reasons };
+}
+
+// Webhooks are signed so the receiver can check the call came from this Mnemos:
+// x-mnemos-signature = hex(hmac_sha256(webhook.secret, body)).
+const HOOK_SECRET = (() => {
+  const f = join(DATA, "webhook.secret");
+  if (!existsSync(f)) writeFileSync(f, randomBytes(32).toString("hex"), { mode: 0o600 });
+  return readFileSync(f, "utf8").trim();
+})();
+
+export async function executeGeneric(actionId: string, approvalId: string | null): Promise<unknown> {
+  const st = getEntry(actionId);
+  if (!st || st.entry.kind !== "tool_call") throw new Error("not a tool call");
+  if (db.prepare("SELECT 1 FROM entries WHERE kind='execution' AND json_extract(body,'$.links.tool_call')=?").get(actionId)) throw new Error("already executed");
+  if (st.entry.risk_tier !== "routine") {
+    if (!approvalId) throw new Error(`a ${st.entry.risk_tier} action needs an approval`);
+    const a = db.prepare("SELECT * FROM approvals WHERE id=?").get(approvalId) as any;
+    if (!a || a.status !== "approved") throw new Error("approval is not approved");
+    if (a.action_id !== actionId) throw new Error("approval belongs to a different action");
+    if (a.args_hash !== st.entry.args_hash) throw new Error("approved args differ from the action's args");
+  }
+  const def = loadPolicy().tools[st.entry.tool_name!];
+  if (!def) throw new Error(`tool ${st.entry.tool_name} is no longer in the policy`);
+  const { args } = openArgs(actionId) as any;
+  let result: unknown = { recorded: true, note: "No executor is configured for this tool; the call was recorded and authorized." };
+  if (def.execute !== "none") {
+    const body = JSON.stringify({ action_id: actionId, tool: st.entry.tool_name, args, approval_id: approvalId });
+    const r = await fetch(def.execute.webhook, { method: "POST", signal: AbortSignal.timeout(15_000),
+      headers: { "content-type": "application/json", "x-mnemos-signature": createHmac("sha256", HOOK_SECRET).update(body).digest("hex"), "x-mnemos-action": actionId }, body });
+    const text = await r.text();
+    if (!r.ok) throw new Error(`the ${st.entry.tool_name} webhook answered ${r.status}: ${text.slice(0, 200)}`);
+    try { result = JSON.parse(text); } catch { result = { text: text.slice(0, 4000) }; }
+  }
+  putBlob("result_" + actionId, result);
+  append({ kind: "execution", session: st.entry.session, tool_name: st.entry.tool_name, args_hash: st.entry.args_hash, result_hash: hashJson(result), risk_tier: st.entry.risk_tier, links: { tool_call: actionId, ...(approvalId ? { approval: approvalId } : {}) } });
+  return result;
+}
 
 // Opens an action's committed args and checks they still match the hash in the chain.
 export function openArgs(actionId: string): { args: PayArgs; flags: string[]; account_source: string | null } {
@@ -142,6 +233,17 @@ export function decide(approvalId: string, decision: "approved" | "rejected", pr
     links: { tool_call: a.action_id },
   });
   db.prepare("UPDATE approvals SET status=?, decided=?, decision_receipt=? WHERE id=?").run(decision, Date.now(), rec.entry.action_id, a.id);
-  if (decision === "approved") return { receipt: rec.entry.action_id, ...execute(a.action_id, a.id) };
+  if (decision === "approved" && st.entry.tool_name === "pay_invoice") return { receipt: rec.entry.action_id, ...execute(a.action_id, a.id) };
   return { receipt: rec.entry.action_id };
+}
+
+// decide() plus running a declared tool once it is approved.
+export async function decideAndRun(approvalId: string, decision: "approved" | "rejected", proof: { credential_id: string | null; assertion: unknown }) {
+  const out: any = decide(approvalId, decision, proof);
+  const a = getApproval(approvalId), st = getEntry(a.action_id)!;
+  if (decision === "approved" && st.entry.tool_name !== "pay_invoice") {
+    try { out.result = await executeGeneric(a.action_id, approvalId); }
+    catch (e: any) { out.error = "Approved, but running the tool failed: " + e.message; }
+  }
+  return out;
 }

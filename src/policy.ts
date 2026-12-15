@@ -18,9 +18,10 @@ export type Policy = {
   account_changed: Tier;
   unknown_sender_domain: "raise" | Tier | "off";
   unlinked_call: Tier;
+  tools: Record<string, ToolDef>;
 };
 const TIERS: Tier[] = ["routine", "high", "critical"];
-const DEFAULTS: Policy = { high_amount: 1_000_000, new_payee: "high", account_changed: "critical", unknown_sender_domain: "raise", unlinked_call: "critical" };
+const DEFAULTS: Policy = { high_amount: 1_000_000, new_payee: "high", account_changed: "critical", unknown_sender_domain: "raise", unlinked_call: "critical", tools: {} };
 
 export function parsePolicy(text: string): Policy {
   const p = { ...DEFAULTS, ...(YAML.parse(text) || {}) } as Policy;
@@ -28,7 +29,99 @@ export function parsePolicy(text: string): Policy {
   for (const k of ["new_payee", "account_changed", "unlinked_call"] as const)
     if (!TIERS.includes(p[k])) throw new Error(`${k} must be one of: ${TIERS.join(", ")}`);
   if (!["raise", "off", ...TIERS].includes(p.unknown_sender_domain)) throw new Error("unknown_sender_domain must be raise, off or a tier");
+  p.tools = parseTools((p as any).tools);
   return p;
+}
+
+// ---- other tools, declared in the policy file ----
+// tools:
+//   send_email:
+//     description: Send an email.
+//     args: { to: string, subject: string, body: string }
+//     optional: [cc]
+//     tier: routine                       # the tier when no rule fires
+//     rules:
+//       - when: to not_ends_with "@mycompany.com"
+//         tier: high
+//         reason: The email leaves the company.
+//     execute: none                       # or: { webhook: "https://example.com/hook" }
+export type ArgType = "string" | "number" | "integer" | "boolean";
+export const OPS = [">=", "<=", ">", "<", "==", "!=", "contains", "starts_with", "ends_with", "not_ends_with"] as const;
+export type Op = (typeof OPS)[number];
+export type ToolRule = { arg: string; op: Op; value: string | number | boolean; tier: Tier; reason: string };
+export type ToolDef = { description: string; args: Record<string, ArgType>; optional: string[]; tier: Tier; rules: ToolRule[]; execute: "none" | { webhook: string } };
+
+function parseWhen(s: unknown, args: Record<string, ArgType>, where: string): { arg: string; op: Op; value: string | number | boolean } {
+  const m = typeof s === "string" ? s.trim().match(/^([a-z_][a-z0-9_]*)\s+(>=|<=|==|!=|>|<|contains|starts_with|ends_with|not_ends_with)\s+(.+)$/i) : null;
+  if (!m) throw new Error(`${where}: "when" must look like: amount >= 1000000  or  to ends_with "@mycompany.com"`);
+  const [, arg, op, raw] = m;
+  if (!args[arg]) throw new Error(`${where}: "${arg}" is not one of this tool's args`);
+  const unq = raw.trim().replace(/^"(.*)"$/, "$1").replace(/^'(.*)'$/, "$1");
+  const value = /^-?\d+(\.\d+)?$/.test(unq) && raw.trim()[0] !== '"' ? Number(unq) : unq === "true" ? true : unq === "false" ? false : unq;
+  if (["<", "<=", ">", ">="].includes(op) && typeof value !== "number") throw new Error(`${where}: ${op} needs a number`);
+  return { arg, op: op as Op, value };
+}
+
+export function parseTools(raw: unknown): Record<string, ToolDef> {
+  if (raw == null) return {};
+  if (typeof raw !== "object" || Array.isArray(raw)) throw new Error("tools must be a map of tool name to its definition");
+  const out: Record<string, ToolDef> = {};
+  for (const [name, d] of Object.entries(raw as Record<string, any>)) {
+    const at = `tools.${name}`;
+    if (!/^[a-z][a-z0-9_]{1,40}$/.test(name)) throw new Error(`${at}: names use lowercase letters, digits and _`);
+    if (name === "pay_invoice") throw new Error(`${at}: pay_invoice is built in and cannot be redefined`);
+    if (!d || typeof d !== "object") throw new Error(`${at}: needs description, args and tier`);
+    if (typeof d.description !== "string" || !d.description.trim()) throw new Error(`${at}.description is required`);
+    const args: Record<string, ArgType> = {};
+    for (const [k, t] of Object.entries(d.args || {})) {
+      if (!/^[a-z_][a-z0-9_]*$/i.test(k)) throw new Error(`${at}.args: bad arg name ${k}`);
+      if (!["string", "number", "integer", "boolean"].includes(t as string)) throw new Error(`${at}.args.${k} must be string, number, integer or boolean`);
+      args[k] = t as ArgType;
+    }
+    if (!Object.keys(args).length) throw new Error(`${at}.args needs at least one arg`);
+    const optional: string[] = Array.isArray(d.optional) ? d.optional.map(String) : [];
+    for (const k of optional) if (!args[k]) throw new Error(`${at}.optional: ${k} is not an arg`);
+    const tier: Tier = d.tier ?? "routine";
+    if (!TIERS.includes(tier)) throw new Error(`${at}.tier must be one of: ${TIERS.join(", ")}`);
+    const rules: ToolRule[] = (Array.isArray(d.rules) ? d.rules : []).map((r: any, i: number) => {
+      const w = `${at}.rules[${i}]`;
+      if (!TIERS.includes(r?.tier)) throw new Error(`${w}.tier must be one of: ${TIERS.join(", ")}`);
+      const c = parseWhen(r.when, args, w);
+      return { ...c, tier: r.tier, reason: typeof r.reason === "string" && r.reason.trim() ? r.reason.trim() : `${r.when}` };
+    });
+    let execute: ToolDef["execute"] = "none";
+    if (d.execute && d.execute !== "none") {
+      const u = d.execute?.webhook;
+      if (typeof u !== "string" || !/^(https:\/\/|http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/)/.test(u)) throw new Error(`${at}.execute.webhook must be an https:// URL (or http://localhost)`);
+      execute = { webhook: u };
+    }
+    out[name] = { description: d.description.trim(), args, optional, tier, rules, execute };
+  }
+  return out;
+}
+
+const test = (v: any, op: Op, x: any): boolean => {
+  switch (op) {
+    case ">=": return typeof v === "number" && v >= x;
+    case "<=": return typeof v === "number" && v <= x;
+    case ">": return typeof v === "number" && v > x;
+    case "<": return typeof v === "number" && v < x;
+    case "==": return String(v) === String(x);
+    case "!=": return String(v) !== String(x);
+    case "contains": return String(v).toLowerCase().includes(String(x).toLowerCase());
+    case "starts_with": return String(v).toLowerCase().startsWith(String(x).toLowerCase());
+    case "ends_with": return String(v).toLowerCase().endsWith(String(x).toLowerCase());
+    case "not_ends_with": return !String(v).toLowerCase().endsWith(String(x).toLowerCase());
+  }
+};
+
+export function evaluateTool(def: ToolDef, args: Record<string, unknown>, ctx: { linked: boolean }, p: Policy = loadPolicy()): { tier: Tier; reasons: string[]; flags: string[] } {
+  let tier: Tier = def.tier;
+  const reasons: string[] = [], flags: string[] = [];
+  if (def.tier !== "routine") { flags.push("TOOL_TIER"); reasons.push(`This tool is ${def.tier} by policy.`); }
+  if (!ctx.linked) { tier = max(tier, p.unlinked_call); flags.push("UNLINKED"); reasons.push("No recorded model call proposed this exact tool call."); }
+  for (const r of def.rules) if (args[r.arg] !== undefined && test(args[r.arg], r.op, r.value)) { tier = max(tier, r.tier); flags.push("RULE"); reasons.push(r.reason); }
+  return { tier, reasons, flags };
 }
 export const loadPolicy = (): Policy => parsePolicy(readFileSync(POLICY_FILE, "utf8"));
 export const policyText = () => readFileSync(POLICY_FILE, "utf8");

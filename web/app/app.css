@@ -101,3 +101,13 @@ th{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--soft
 }
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 .tabs b[hidden]{display:none}
+/* sign in */
+.signout{margin-left:auto;background:none;border:1px solid rgba(253,246,220,.35);color:var(--cream);font:500 12.5px Inter,sans-serif;padding:6px 14px;border-radius:99px;cursor:pointer;opacity:.85}
+.signout:hover{opacity:1;background:rgba(253,246,220,.1)}
+body.locked .tabs,body.locked .signout{display:none}
+.login{max-width:480px;margin:9vh auto 0}
+.login .lede{margin:10px 0 22px}
+.field{display:flex;flex-direction:column;gap:6px;font-size:12px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--soft);margin-bottom:16px}
+.field input{font:500 16px "JetBrains Mono",monospace;letter-spacing:.08em;padding:11px 14px;border:1px solid var(--line);border-radius:10px;background:var(--paper);color:var(--ink);text-transform:uppercase}
+.field input:focus{outline:2px solid var(--wine);outline-offset:1px}
+.approve .args{margin:18px 0 6px}

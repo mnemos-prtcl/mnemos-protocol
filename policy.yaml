@@ -16,3 +16,17 @@ unknown_sender_domain: raise
 
 # A tool call that no recorded model call proposed (the agent bypassed the proxy, or the args were altered).
 unlinked_call: critical
+
+# Other tools your agent may call. Each one is recorded, checked against its rules and,
+# when a rule fires, held until you approve it with your passkey. Uncomment to try:
+#
+# tools:
+#   send_email:
+#     description: Send an email.
+#     args: { to: string, subject: string, body: string }
+#     tier: routine
+#     rules:
+#       - when: to not_ends_with "@mycompany.com"
+#         tier: high
+#         reason: The email leaves the company.
+#     execute: none            # or { webhook: "https://example.com/mnemos-hook" }, signed with data/webhook.secret
