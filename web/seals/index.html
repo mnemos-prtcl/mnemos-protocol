@@ -103,7 +103,7 @@ async function load() {
     $("#seals").innerHTML = rows.length ? `<table><thead><tr><th>Period</th><th>Receipts</th><th>Merkle root</th><th>On-chain</th></tr></thead><tbody>${rows.map((x) => `
       <tr><td>${new Date(x.period_start * 1000).toLocaleString()}</td><td>#${x.first_seq}–${x.last_seq} <span style="color:var(--soft)">(${x.count})</span></td>
       <td class="mono" title="${esc(x.root)}">${esc(short(x.root, 14))}</td>
-      <td class="mono">${x.anchor_tx && /^0x[0-9a-f]{64}$/i.test(x.anchor_tx) ? `<a href="${esc(EXP)}/tx/${esc(x.anchor_tx)}">${esc(short(x.anchor_tx, 10))}</a>` : x.anchored ? "confirmed" : "pending"}</td></tr>`).join("")}</tbody></table>` : `<p class="empty">No closed period yet.</p>`;
+      <td class="mono">${x.anchor_tx && /^0x[0-9a-f]{64}$/i.test(x.anchor_tx) ? `<a href="${esc(EXP)}/tx/${esc(x.anchor_tx)}">${esc(short(x.anchor_tx, 10))}</a>` : x.anchored ? "confirmed" : "not on mainnet"}</td></tr>`).join("")}</tbody></table>` : `<p class="empty">No closed period yet.</p>`;
   } catch (e) {
     $("#stats").innerHTML = `<div class="stat"><dt>Engine</dt><dd style="font-size:15px">${esc(e.message)}</dd></div>`;
     $("#seals").innerHTML = `<p class="empty">Seals will show here once the engine answers.</p>`;

@@ -12,7 +12,7 @@ import { getEntry, listEntries, verifyChain } from "./recorder.ts";
 import { runTool, decideAndRun, toolList, getApproval, issueChallenge, consumeChallenge, listApprovals, openArgs, argsRef } from "./gateway.ts";
 import { createSession, sessionFrom, endSession, sessionCookie, clearCookie, setupCode, setupCodeOk, passkeyCount, rateLimited } from "./auth.ts";
 import { policyText, savePolicy } from "./policy.ts";
-import { sealDue, retryAnchors, listSeals, sealerPubHex, PERIOD_SEC, anchorConfig, workspaceId } from "./sealer.ts";
+import { sealDue, retryAnchors, listSeals, sealerPubHex, PERIOD_SEC, anchorConfig, workspaceId, readAnchoredRoot } from "./sealer.ts";
 import { verifyReceipt, proofFor } from "./verifier.ts";
 import { handleMessages, mockRespond, mockSSE, replay, PORT } from "./proxy.ts";
 import { PKG_ROOT } from "./paths.ts";
@@ -32,6 +32,16 @@ if (!existsSync(TOKEN_FILE)) writeFileSync(TOKEN_FILE, randomBytes(24).toString(
 const GATEWAY_TOKEN = readFileSync(TOKEN_FILE, "utf8").trim();
 const tokenOk = (t: unknown) => typeof t === "string" && t.length === GATEWAY_TOKEN.length && timingSafeEqual(Buffer.from(t), Buffer.from(GATEWAY_TOKEN));
 
+// on-chain lookups for the public page, cached: a confirmed root never changes, a miss is retried after 10 minutes
+const chainSeen = new Map<number, { ok: boolean; at: number }>();
+async function onChain(period: number, root: string): Promise<boolean> {
+  const c = chainSeen.get(period);
+  if (c && (c.ok || Date.now() - c.at < 600_000)) return c.ok;
+  let ok = false;
+  try { const r = await readAnchoredRoot(period); ok = !!r && r.root.toLowerCase().replace(/^0x/, "") === String(root).toLowerCase().replace(/^0x/, ""); } catch { return false; }
+  chainSeen.set(period, { ok, at: Date.now() });
+  return ok;
+}
 // the client address: nginx on the same host passes the real one in x-real-ip
 const clientIp = (req: any) => { const r = req.socket.remoteAddress || ""; return (/^(::1|127\.|::ffff:127\.)/.test(r) && req.headers["x-real-ip"]) || r; };
 const json = (res: any, code: number, v: unknown) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(v)); };
@@ -93,7 +103,11 @@ async function api(req: any, res: any, url: URL) {
       const a = anchorConfig(), chain = verifyChain();
       return json(res, 200, { pubkey: sealerPubHex(), period_sec: PERIOD_SEC, workspace_id: workspaceId, receipts: chain.count, chain_ok: chain.ok,
         anchor: a ? { address: a.address, chain_id: a.chainId, explorer: EXPLORER } : null,
-        seals: listSeals().map((x: any) => ({ period_start: x.period_start, count: x.count, first_seq: x.first_seq, last_seq: x.last_seq, root: x.root, anchor_tx: x.anchor_tx || null, anchored: !!x.anchor_tx })) });
+        seals: await Promise.all(listSeals().map(async (x: any) => {
+          // a seal counts as on-chain only if the configured contract holds this exact root (older ones went to a test chain)
+          const on = x.anchor_tx ? await onChain(x.period_start, x.root) : false;
+          return { period_start: x.period_start, count: x.count, first_seq: x.first_seq, last_seq: x.last_seq, root: x.root, anchor_tx: on ? x.anchor_tx : null, anchored: on };
+        })) });
     }
     if ((mm = p.match(/^\/api\/public\/verify\/(act_\w+)$/))) {
       const v = await verifyReceipt(mm[1]), pr = proofFor(mm[1]);
