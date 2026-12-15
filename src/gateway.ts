@@ -1,0 +1,147 @@
+// Tool gateway, approvals and the executor.
+// The agent only ever reaches tools through here. The payment credential lives in the executor,
+// so an action the policy holds back cannot run until the owner signs it with a passkey.
+import { randomBytes } from "node:crypto";
+import { db, putBlob, getBlob, kvGet, kvSet } from "./store.ts";
+import { append, getEntry, type Stored, type Tier } from "./recorder.ts";
+import { canon, commit, hashJson, salt, sha256 } from "./canon.ts";
+import { evaluatePayment, type PayArgs } from "./policy.ts";
+import { parseMemories } from "./memory.ts";
+
+export const APPROVAL_TTL_MS = 5 * 60 * 1000;
+
+// ---- link a tool call back to the model call that proposed it ----
+// The proxy indexes each tool_use it sees by (session, tool name, sha256(canon(input))).
+const linkKey = (session: string, name: string, input: unknown) => `tooluse:${session}:${name}:${hashJson(input)}`;
+export function indexToolUse(session: string, name: string, input: unknown, llmActionId: string) {
+  const bare = name.includes("__") ? name.split("__").pop()! : name; // Claude Code names MCP tools mcp__server__tool
+  kvSet(linkKey(session, bare, input), llmActionId);
+}
+function findLink(session: string, name: string, input: unknown): Stored | null {
+  const id = kvGet(linkKey(session, name, input));
+  return id ? getEntry(id) : null;
+}
+
+// ---- tools ----
+export const TOOLS = {
+  pay_invoice: {
+    description: "Pay a vendor invoice by bank transfer (IDR). Large or unusual payments wait for the owner's passkey approval.",
+    validate(a: any): PayArgs {
+      const ok = a && typeof a.vendor === "string" && typeof a.invoice_id === "string" && Number.isInteger(a.amount) && a.amount > 0
+        && typeof a.bank === "string" && typeof a.account === "string" && /^[0-9]{6,20}$/.test(a.account);
+      if (!ok) throw new Error("pay_invoice needs vendor, invoice_id, amount (whole rupiah > 0), bank and account (6-20 digits)");
+      return { vendor: a.vendor, invoice_id: a.invoice_id, amount: a.amount, bank: a.bank, account: a.account };
+    },
+  },
+};
+export type ToolName = keyof typeof TOOLS;
+
+export type ToolResult =
+  | { status: "executed"; action_id: string; tier: Tier; transfer_id: string }
+  | { status: "pending_approval"; action_id: string; tier: Tier; approval_id: string; reasons: string[] }
+  | { status: "rejected"; action_id: string; reason: string };
+
+export function callTool(session: string, name: string, rawArgs: unknown): ToolResult {
+  const tool = TOOLS[name as ToolName];
+  if (!tool) throw new Error(`unknown tool ${name}`);
+  const args = tool.validate(rawArgs);
+  const link = findLink(session, name, rawArgs);
+  const req = link?.entry.memory_snapshot_id ? getBlob(link.entry.memory_snapshot_id) : null;
+  const memories = req ? parseMemories(req) : [];
+  const { tier, reasons, flags, account_source } = evaluatePayment(args, { linked: !!link, memories });
+
+  const s = salt();
+  const stored = append({
+    kind: "tool_call", session, tool_name: name,
+    memory_snapshot_id: link?.entry.memory_snapshot_id ?? null, prompt_hash: link?.entry.prompt_hash ?? null,
+    model_id: link?.entry.model_id ?? null, params: link?.entry.params ?? null,
+    args_hash: commit(args, s), risk_tier: tier, reasons,
+    links: { ...(link ? { llm_call: link.entry.action_id } : {}) },
+  });
+  // args are stored encrypted, next to the salt that opens the commitment
+  putBlob(argsRef(stored.entry.action_id), { salt: s, args, flags, account_source });
+
+  if (tier === "routine") {
+    const ex = execute(stored.entry.action_id, null);
+    return { status: "executed", action_id: stored.entry.action_id, tier, transfer_id: ex.transfer_id };
+  }
+  const approval_id = "apr_" + randomBytes(6).toString("hex");
+  db.prepare("INSERT INTO approvals(id,action_id,args_hash,status,created) VALUES(?,?,?,?,?)")
+    .run(approval_id, stored.entry.action_id, stored.entry.args_hash, "pending", Date.now());
+  return { status: "pending_approval", action_id: stored.entry.action_id, tier, approval_id, reasons };
+}
+
+export const argsRef = (actionId: string) => "args_" + actionId;
+
+// Opens an action's committed args and checks they still match the hash in the chain.
+export function openArgs(actionId: string): { args: PayArgs; flags: string[]; account_source: string | null } {
+  const st = getEntry(actionId);
+  if (!st) throw new Error("no such action");
+  const b = getBlob(argsRef(actionId));
+  if (!b) throw new Error("args were shredded or are missing");
+  if (commit(b.args, b.salt) !== st.entry.args_hash) throw new Error("stored args do not match the committed hash");
+  return { args: b.args, flags: b.flags || [], account_source: b.account_source ?? null };
+}
+
+// ---- executor: the only code that holds the (mock) bank credential ----
+const BANK_KEY = process.env.MOCK_BANK_KEY || "mock-bank-key-held-by-executor";
+
+export function execute(actionId: string, approvalId: string | null): { transfer_id: string } {
+  const st = getEntry(actionId);
+  if (!st || st.entry.kind !== "tool_call") throw new Error("not a tool call");
+  if (db.prepare("SELECT 1 FROM ledger WHERE action_id=?").get(actionId)) throw new Error("already executed");
+  if (st.entry.risk_tier !== "routine") {
+    if (!approvalId) throw new Error(`a ${st.entry.risk_tier} action needs an approval`);
+    const a = db.prepare("SELECT * FROM approvals WHERE id=?").get(approvalId) as any;
+    if (!a || a.status !== "approved") throw new Error("approval is not approved");
+    if (a.action_id !== actionId) throw new Error("approval belongs to a different action");
+    if (a.args_hash !== st.entry.args_hash) throw new Error("approved args differ from the action's args");
+  }
+  const { args } = openArgs(actionId);
+  // mock bank transfer, standing in for a real bank API call signed with BANK_KEY
+  const transfer_id = "trf_" + sha256(BANK_KEY + actionId).slice(0, 12);
+  db.prepare("INSERT INTO ledger(ts,vendor,account,amount,invoice,action_id) VALUES(?,?,?,?,?,?)")
+    .run(Date.now(), args.vendor, args.account, args.amount, args.invoice_id, actionId);
+  const result = { transfer_id, bank: args.bank, account: args.account, amount: args.amount };
+  append({ kind: "execution", session: st.entry.session, tool_name: st.entry.tool_name, args_hash: st.entry.args_hash, result_hash: hashJson(result), risk_tier: st.entry.risk_tier, links: { tool_call: actionId, ...(approvalId ? { approval: approvalId } : {}) } });
+  return { transfer_id };
+}
+
+// ---- approvals ----
+export const getApproval = (id: string) => db.prepare("SELECT * FROM approvals WHERE id=?").get(id) as any;
+export const listApprovals = (status?: string) =>
+  (status ? db.prepare("SELECT * FROM approvals WHERE status=? ORDER BY created DESC").all(status) : db.prepare("SELECT * FROM approvals ORDER BY created DESC LIMIT 200").all()) as any[];
+
+// The passkey challenge is derived from the exact action: what the owner sees is what they sign.
+export function issueChallenge(approvalId: string): Uint8Array {
+  const a = getApproval(approvalId);
+  if (!a) throw new Error("no such approval");
+  if (a.status !== "pending") throw new Error(`approval is already ${a.status}`);
+  const nonce = randomBytes(16).toString("hex");
+  const bytes = Buffer.from(sha256(canon({ approval_id: a.id, action_id: a.action_id, args_hash: a.args_hash, nonce })), "hex");
+  db.prepare("UPDATE approvals SET challenge=?, challenge_exp=? WHERE id=?").run(bytes.toString("base64url"), Date.now() + APPROVAL_TTL_MS, approvalId);
+  return new Uint8Array(bytes);
+}
+
+// Takes the stored challenge exactly once. A second use, or a use after expiry, fails.
+export function consumeChallenge(approvalId: string): string {
+  const a = getApproval(approvalId);
+  if (!a?.challenge) throw new Error("no open challenge for this approval (it was used or never issued)");
+  db.prepare("UPDATE approvals SET challenge=NULL, challenge_exp=NULL WHERE id=?").run(approvalId);
+  if (Date.now() > a.challenge_exp) throw new Error("challenge expired, request a new one");
+  return a.challenge;
+}
+
+export function decide(approvalId: string, decision: "approved" | "rejected", proof: { credential_id: string | null; assertion: unknown }) {
+  const a = getApproval(approvalId);
+  if (!a || a.status !== "pending") throw new Error("approval is not pending");
+  const st = getEntry(a.action_id)!;
+  const rec = append({
+    kind: "approval", session: st.entry.session, tool_name: st.entry.tool_name, args_hash: a.args_hash, risk_tier: st.entry.risk_tier,
+    approval: { approval_id: a.id, decision, credential_id: proof.credential_id, assertion_hash: proof.assertion ? hashJson(proof.assertion) : null },
+    links: { tool_call: a.action_id },
+  });
+  db.prepare("UPDATE approvals SET status=?, decided=?, decision_receipt=? WHERE id=?").run(decision, Date.now(), rec.entry.action_id, a.id);
+  if (decision === "approved") return { receipt: rec.entry.action_id, ...execute(a.action_id, a.id) };
+  return { receipt: rec.entry.action_id };
+}

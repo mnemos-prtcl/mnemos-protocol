@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mnemos dashboard</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,400..700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="app.css">
+<link rel="icon" type="image/png" href="../favicon.png">
+</head>
+<body>
+<header class="bar">
+  <a class="brand" href="../"><img class="mark" src="../img/logo-96.png" width="96" height="96" alt=""><span>Mnemos</span></a>
+  <nav class="tabs" aria-label="Dashboard">
+    <a href="#/">Receipts</a>
+    <a href="#/approvals">Approvals <b id="pendingBadge" hidden></b></a>
+    <a href="#/seals">Seals</a>
+    <a href="#/ledger">Payments</a>
+    <a href="#/policy">Policy</a>
+    <a href="#/passkey">Passkey</a>
+  </nav>
+</header>
+<div class="origin-warn" id="originWarn" hidden>Passkeys only work on <a id="originLink" href="#">localhost</a>. Open the dashboard there to approve.</div>
+<main id="view" tabindex="-1"></main>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<script src="app.js" type="module"></script>
+</body>
+</html>
