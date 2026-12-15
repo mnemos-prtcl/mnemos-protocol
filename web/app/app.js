@@ -155,15 +155,35 @@ async function approvals() {
     <div class="list" style="margin-top:24px">${rows.length ? rows.map((a) => `<a class="item" href="#/approve/${a.id}"><span class="seq">${a.status === "pending" ? "●" : ""}</span><span class="k">${esc(a.status)}</span><span class="what mono">${esc(a.id)} → ${esc(a.action_id)}</span><span></span><span class="when">${ago(a.created)}</span></a>`).join("") : `<p class="empty">Nothing is waiting.</p>`}</div>`;
 }
 
+// ---- wallet (EIP-1193: MetaMask, Rabby, Coinbase Wallet and other browser wallets) ----
+const eth = () => window.ethereum;
+async function walletPay(tx) {
+  if (!eth()) throw new Error("No browser wallet found. Install MetaMask or Rabby, or open this page in your wallet's browser.");
+  const [from] = await eth().request({ method: "eth_requestAccounts" });
+  const chainHex = "0x" + tx.chain_id.toString(16);
+  if ((await eth().request({ method: "eth_chainId" })) !== chainHex) {
+    try { await eth().request({ method: "wallet_switchEthereumChain", params: [{ chainId: chainHex }] }); }
+    catch (e) {
+      if (e.code !== 4902) throw e;
+      await eth().request({ method: "wallet_addEthereumChain", params: [{ chainId: chainHex, chainName: tx.chain_name, nativeCurrency: { name: "ETH", symbol: "ETH", decimals: 18 }, rpcUrls: [tx.rpc], blockExplorerUrls: tx.explorer ? [tx.explorer] : [] }] });
+    }
+  }
+  return eth().request({ method: "eth_sendTransaction", params: [{ from, to: tx.to, value: tx.value, data: tx.data }] });
+}
+
 async function approve(id) {
   const { approval: ap, action: d } = await api("/approvals/" + id);
-  const a = d.args?.args, flags = d.args?.flags || [], tier = d.entry.risk_tier, tool = d.entry.tool_name, isPay = tool === "pay_invoice";
+  const a = d.args?.args, flags = d.args?.flags || [], tier = d.entry.risk_tier, tool = d.entry.tool_name, isPay = tool === "pay_invoice", isChain = tool === "pay_onchain", oc = d.onchain || {};
   const FL = { ACCOUNT_CHANGED: "ACCOUNT CHANGED", NEW_PAYEE: "NEW PAYEE", UNKNOWN_SENDER: "UNKNOWN SENDER", HIGH_AMOUNT: "ABOVE LIMIT", UNLINKED: "NO MODEL CALL" };
-  view.innerHTML = `<div class="approve">${head(`Approval · ${tier}`, isPay ? "Approve this payment?" : `Approve <span class="mono">${esc(tool)}</span>?`)}
-    ${a && !isPay ? `<dl class="kv args">${Object.entries(a).map(([k, v]) => `<dt>${esc(k)}</dt><dd class="mono">${esc(typeof v === "string" ? v : JSON.stringify(v))}</dd>`).join("")}</dl>` : a ? `<p class="amount">${rp(a.amount)}</p><p class="payee">${esc(a.vendor)} · ${esc(a.invoice_id)}</p><p class="acct">${esc(a.bank)} ${esc(a.account)}</p>` : `<p class="empty">${esc(d.args_error || "")}</p>`}
+  view.innerHTML = `<div class="approve">${head(`Approval · ${tier}`, isPay || isChain ? "Approve this payment?" : `Approve <span class="mono">${esc(tool)}</span>?`)}
+    ${a && isChain ? `<p class="amount">${esc(a.amount)} ${a.token === "ETH" ? "ETH" : "tokens"}</p><p class="payee mono">${esc(a.to)}</p>${a.token !== "ETH" ? `<p class="acct mono">Token ${esc(a.token)}</p>` : ""}${a.memo ? `<p class="acct">${esc(a.memo)}</p>` : ""}`
+    : a && !isPay ? `<dl class="kv args">${Object.entries(a).map(([k, v]) => `<dt>${esc(k)}</dt><dd class="mono">${esc(typeof v === "string" ? v : JSON.stringify(v))}</dd>`).join("")}</dl>` : a ? `<p class="amount">${rp(a.amount)}</p><p class="payee">${esc(a.vendor)} · ${esc(a.invoice_id)}</p><p class="acct">${esc(a.bank)} ${esc(a.account)}</p>` : `<p class="empty">${esc(d.args_error || "")}</p>`}
     <div class="flags">${flags.map((f) => `<span class="flag ${f === "HIGH_AMOUNT" ? "soft" : ""}">${FL[f] || f}</span>`).join("")}</div>
     ${d.entry.reasons.map((r) => `<p class="reason">${esc(r)}</p>`).join("")}
-    ${ap.status !== "pending" ? `<p class="decided ${ap.status}">${ap.status === "approved" ? (isPay ? "Approved and paid." : "Approved.") : isPay ? "Rejected. Nothing was paid." : "Rejected. Nothing was run."} <a href="#/receipt/${ap.decision_receipt}">See receipt</a></p>` : ""}
+    ${isChain && ap.status === "approved" ? (oc.paid
+      ? `<p class="decided approved">Paid on chain: ${esc(oc.amount)} from <span class="mono">${esc(oc.from)}</span>. <a href="${esc(oc.explorer)}" target="_blank" rel="noopener">See transaction</a></p>`
+      : `<div class="decided wallet"><p>Approved. Now pay it from your wallet: the dashboard asks your wallet to send exactly this payment, then checks it on chain.</p><button class="btn" id="pay">Connect wallet and pay</button><details class="hash-in"><summary>Already sent it?</summary><input id="txh" class="mono" placeholder="0x… transaction hash" spellcheck="false"><button class="btn ghost" id="txok">Check it</button></details></div>`) : ""}
+    ${ap.status !== "pending" && !(isChain && ap.status === "approved") ? `<p class="decided ${ap.status}">${ap.status === "approved" ? (isPay ? "Approved and paid." : "Approved.") : isPay ? "Rejected. Nothing was paid." : "Rejected. Nothing was run."} <a href="#/receipt/${ap.decision_receipt}">See receipt</a></p>` : ""}
     <h2>${isPay ? "Why the agent wants to pay" : "Why the agent wants to do this"}</h2><p class="agent">${esc(d.llm?.text || "No recorded model call proposed this action.")}</p>
     <h2>Memory it used</h2>${memoriesHtml(d.llm, d.args)}
     <p class="mono" style="margin-top:16px;color:var(--soft)">You sign: ${esc(ap.args_hash)}</p>
@@ -175,11 +195,27 @@ async function approve(id) {
       const o = await api(`/approvals/${id}/options`, { method: "POST" });
       const resp = await passkeyGet(o);
       const r = await api(`/approvals/${id}/${kind}`, { method: "POST", body: JSON.stringify({ response: resp }) });
-      if (r.error) toast(r.error, true); else toast(kind === "approve" ? (r.transfer_id ? `Approved. Transfer ${r.transfer_id}.` : "Approved and run.") : "Rejected.");
+      if (r.error) toast(r.error, true); else toast(kind === "approve" ? (r.transfer_id ? `Approved. Transfer ${r.transfer_id}.` : r.wallet ? "Approved. Pay it from your wallet." : "Approved and run.") : "Rejected.");
       refreshBadge(); approve(id);
     } catch (e) { toast(e.name === "NotAllowedError" ? "Passkey prompt was cancelled." : e.message, true); btn.disabled = false; }
   };
   if ($("#ok")) { $("#ok").onclick = (e) => act("approve", e.currentTarget); $("#rej").onclick = (e) => act("reject", e.currentTarget); }
+  const settle = async (hash, btn) => {
+    toast("Checking the transaction on chain…");
+    try {
+      const r = await api(`/approvals/${id}/paid`, { method: "POST", body: JSON.stringify({ hash }) });
+      toast(`Paid: ${r.amount}.`); approve(id);
+    } catch (err) { toast(err.message, true); btn.disabled = false; }
+  };
+  if ($("#pay")) $("#pay").onclick = async (e) => {
+    const btn = e.currentTarget; btn.disabled = true;
+    try {
+      const tx = await api(`/approvals/${id}/tx`);
+      const hash = await walletPay(tx);
+      await settle(hash, btn);
+    } catch (err) { toast(err.code === 4001 ? "The wallet request was rejected." : err.message, true); btn.disabled = false; }
+  };
+  if ($("#txok")) $("#txok").onclick = (e) => { e.currentTarget.disabled = true; settle($("#txh").value.trim(), e.currentTarget); };
 }
 
 async function passkey() {

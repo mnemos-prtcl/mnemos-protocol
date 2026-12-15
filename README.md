@@ -61,6 +61,23 @@ every call is recorded, rules decide the tier, and risky calls wait for your pas
 `execute: { webhook: URL }` the approved call is POSTed to your service, signed in `x-mnemos-signature`
 (HMAC-SHA256 of the body with `data/webhook.secret`).
 
+## Pay on-chain from your own wallet
+
+The built-in `pay_onchain` tool lets an agent propose a payment to an address on Robinhood Chain, in ETH or any ERC-20
+(`{ to, amount: "0.01", token?: "ETH" | 0x…, memo? }`). Every one is held: you approve it with your passkey, then press
+**Connect wallet and pay** in the dashboard. Your browser wallet (MetaMask, Rabby, Coinbase Wallet…) sends exactly the
+approved transaction; the server never holds a payment key. Mnemos then reads the transaction from the chain and records
+the payment only if the address, amount and data match what you approved. A new payee or a large amount is marked critical.
+
+Settings (environment): `MNEMOS_PAY_RPC`, `MNEMOS_PAY_CHAIN_ID` (default Robinhood Chain, 4663), `MNEMOS_PAY_EXPLORER`,
+`MNEMOS_PAY_LARGE_ETH` (default 0.05) and `MNEMOS_PAY_LARGE_TOKEN` (default 500).
+
+## Site admin
+
+`/admin/` is a small password panel that publishes the token CA, ticker and buy/chart links on the landing page
+(read by the page from `/api/public/site`). It cannot approve or pay anything. Set its password with
+`printf 'your-password' | npm run cli -- admin-password`; only a scrypt hash is stored, and sign-in tries are rate limited.
+
 ## Running on a server
 
 Set `ORIGIN=https://your.domain`, `RP_ID=your.domain` and `MNEMOS_REQUIRE_TOKEN=1` (the model proxy then needs

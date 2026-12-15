@@ -111,3 +111,9 @@ body.locked .tabs,body.locked .signout{display:none}
 .field input{font:500 16px "JetBrains Mono",monospace;letter-spacing:.08em;padding:11px 14px;border:1px solid var(--line);border-radius:10px;background:var(--paper);color:var(--ink);text-transform:uppercase}
 .field input:focus{outline:2px solid var(--wine);outline-offset:1px}
 .approve .args{margin:18px 0 6px}
+
+.decided.wallet{background:rgba(91,9,49,.06);border:1px solid rgba(91,9,49,.18);font-weight:500}
+.decided.wallet p{margin:0 0 12px}
+.hash-in{margin-top:12px;font-size:13px}
+.hash-in summary{cursor:pointer;color:var(--soft)}
+.hash-in input{width:100%;margin:10px 0;padding:10px 12px;border-radius:10px;border:1px solid rgba(0,0,0,.15);font-size:13px;background:#fff}

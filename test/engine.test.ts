@@ -224,3 +224,42 @@ test("approving a declared tool calls its webhook once, signed with the webhook 
   srv.close();
   writeFileSync(process.env.MNEMOS_POLICY!, readFileSync("policy.yaml", "utf8"));
 });
+
+test("pay_onchain: args are checked, every payment is held, a new payee is critical", async () => {
+  await assert.rejects(gw.runTool("t-chain", "pay_onchain", { to: "0x123", amount: "1" }), /0x address/);
+  await assert.rejects(gw.runTool("t-chain", "pay_onchain", { to: "0x6342781Ac98E389D9f281F3Ca9388876B636730C", amount: "-1" }), /positive decimal/);
+  await assert.rejects(gw.runTool("t-chain", "pay_onchain", { to: "0x6342781Ac98E389D9f281F3Ca9388876B636730C", amount: "1", token: "USD" }), /ERC-20/);
+  const r: any = await gw.runTool("t-chain", "pay_onchain", { to: "0x6342781ac98e389d9f281f3ca9388876b636730c", amount: "0.001" });
+  assert.equal(r.status, "pending_approval");
+  assert.equal(r.tier, "critical");
+  assert.ok(r.reasons.some((x: string) => /never been paid/.test(x)));
+  assert.ok(gw.toolList().some((t) => t.name === "pay_onchain"));
+  // no transaction to sign before the passkey approval
+  await assert.rejects(gw.walletTx(r.approval_id), /approve it with your passkey first/);
+  const out: any = await gw.decideAndRun(r.approval_id, "approved", { credential_id: null, assertion: null });
+  assert.equal(out.wallet, true);
+  const tx = await gw.walletTx(r.approval_id);
+  assert.equal(tx.to, "0x6342781Ac98E389D9f281F3Ca9388876B636730C");
+  assert.equal(BigInt(tx.value), 10n ** 15n);
+  assert.equal(tx.data, "0x");
+  await assert.rejects(gw.walletPaid(r.approval_id, "not-a-hash"), /not a transaction hash/);
+  assert.equal(gw.onchainState(r.action_id).paid, false);
+});
+
+test("site admin: only a hash of the password is kept, and the CA is validated", async () => {
+  const ad = await import("../src/admin.ts");
+  const { readFileSync: rf } = await import("node:fs");
+  assert.equal(ad.adminEnabled(), false);
+  ad.setAdminPassword("correct-horse");
+  assert.equal(ad.adminPasswordOk("correct-horse"), true);
+  assert.equal(ad.adminPasswordOk("correct-horsf"), false);
+  assert.equal(ad.adminPasswordOk(undefined), false);
+  assert.ok(!rf(join(dir, "admin.json"), "utf8").includes("correct-horse"));
+  assert.throws(() => ad.saveSite({ ca: "0x12" }), /0x contract address/);
+  assert.throws(() => ad.saveSite({ ca: "", launch_url: "javascript:alert(1)" }), /https/);
+  const s = ad.saveSite({ ca: "0x7a4c1df9731bd9cae5f937e58e80928be2ecb4c0", ticker: "mnemos", launch_url: "https://pons.example/token" });
+  assert.match(s.ca, /^0x[0-9a-fA-F]{40}$/);
+  assert.equal(s.ca.toLowerCase(), "0x7a4c1df9731bd9cae5f937e58e80928be2ecb4c0");
+  assert.equal(s.ticker, "$MNEMOS");
+  assert.deepEqual(ad.getSite().ca, s.ca);
+});

@@ -154,6 +154,14 @@ switch (cmd) {
     console.log(`MNEMOS at    ${address}\nread back    ${name} / ${symbol}, supply ${formatEther(supply)}, recipient holds ${formatEther(held)}`);
     break;
   }
+  case "admin-password": {
+    // the site admin password (landing CA panel at /admin/). Read from stdin so it never shows in the process list.
+    const { setAdminPassword } = await import("./admin.ts");
+    const pw = (await new Promise<string>((ok) => { let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => ok(s)); })).trim();
+    setAdminPassword(pw);
+    console.log("admin password set (only a scrypt hash is stored in data/admin.json)");
+    break;
+  }
   default:
     console.log(readFileSync(new URL(import.meta.url), "utf8").split("\n").slice(0, 9).join("\n"));
 }

@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Mnemos admin</title>
+<link rel="icon" type="image/png" href="../favicon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet">
+<style>
+  :root { --ink: #2a2118; --soft: #7a6a58; --gold: #b0894a; --cream: #fbf3e3; --line: rgba(110, 82, 40, .22); --red: #a3341f; --green: #2f6b3a; }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px; color: var(--ink); font: 15px/1.5 "Inter", system-ui, sans-serif;
+    background: radial-gradient(ellipse at 50% 0%, #fffaf0 0%, #f6ead2 60%, #efe0c2 100%); }
+  .card { width: min(520px, 100%); background: rgba(255, 252, 245, .92); border: 1px solid var(--line); border-radius: 22px; padding: 32px; box-shadow: 0 20px 60px rgba(90, 60, 20, .12); }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; margin-bottom: 22px; }
+  .brand img { width: 34px; height: 34px; }
+  .eyebrow { font: 500 11px "JetBrains Mono", monospace; letter-spacing: .14em; text-transform: uppercase; color: var(--gold); margin: 0 0 6px; }
+  h1 { font: 400 40px/1.05 "Instrument Serif", serif; margin: 0 0 8px; }
+  p.lede { color: var(--soft); margin: 0 0 22px; }
+  label { display: block; font-weight: 600; font-size: 13px; margin: 16px 0 6px; }
+  label small { font-weight: 400; color: var(--soft); }
+  input { width: 100%; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--line); background: #fff; font: 14px "Inter", sans-serif; color: var(--ink); }
+  input.mono { font: 500 13px "JetBrains Mono", monospace; }
+  input:focus { outline: 2px solid var(--gold); outline-offset: 1px; }
+  .row { display: flex; gap: 10px; margin-top: 24px; flex-wrap: wrap; }
+  button { border: 0; border-radius: 99px; padding: 12px 22px; font: 600 14px "Inter", sans-serif; cursor: pointer; background: var(--ink); color: var(--cream); min-height: 44px; }
+  button.ghost { background: transparent; color: var(--ink); border: 1.5px solid var(--line); }
+  button:disabled { opacity: .5; cursor: default; }
+  .msg { margin-top: 16px; min-height: 22px; font-size: 14px; }
+  .msg.err { color: var(--red); }
+  .msg.ok { color: var(--green); }
+  .live { margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--line); font-size: 13px; color: var(--soft); }
+  .live a { color: var(--ink); }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main class="card">
+  <div class="brand"><img src="../img/logo-96.png" alt=""><span>Mnemos admin</span></div>
+
+  <form id="login" hidden>
+    <p class="eyebrow">Site admin</p>
+    <h1>Sign in</h1>
+    <p class="lede">Publish the token CA and links on mnemosprotocol.xyz.</p>
+    <label for="pw">Password</label>
+    <input id="pw" type="password" autocomplete="current-password" inputmode="numeric" required>
+    <div class="row"><button type="submit">Sign in</button></div>
+    <p class="msg" id="loginMsg" role="status"></p>
+  </form>
+
+  <form id="panel" hidden>
+    <p class="eyebrow">Landing page</p>
+    <h1>Token details</h1>
+    <p class="lede">Saved changes show on the site's CA bar right away. Leave the CA empty to show “Launching soon on Pons”.</p>
+    <label for="ca">Contract address (CA)</label>
+    <input id="ca" class="mono" placeholder="0x…" spellcheck="false" autocomplete="off">
+    <label for="ticker">Ticker</label>
+    <input id="ticker" class="mono" placeholder="$MNEMOS" spellcheck="false" autocomplete="off">
+    <label for="launch">Launch link <small>(Pons page, optional)</small></label>
+    <input id="launch" placeholder="https://…" spellcheck="false" autocomplete="off">
+    <label for="chart">Chart link <small>(DEX chart, optional)</small></label>
+    <input id="chart" placeholder="https://…" spellcheck="false" autocomplete="off">
+    <div class="row"><button type="submit" id="save">Save and publish</button><button type="button" class="ghost" id="out">Sign out</button></div>
+    <p class="msg" id="panelMsg" role="status"></p>
+    <p class="live" id="live"></p>
+  </form>
+</main>
+<script>
+  const $ = (s) => document.querySelector(s);
+  const api = async (path, opts = {}) => {
+    const r = await fetch("/api/admin/" + path, { ...opts, credentials: "same-origin", headers: { "content-type": "application/json" } });
+    const out = await r.json().catch(() => ({}));
+    if (!r.ok) throw Object.assign(new Error(out.error || "Request failed (" + r.status + ")"), { status: r.status });
+    return out;
+  };
+  const say = (el, text, ok) => { el.textContent = text; el.className = "msg " + (ok ? "ok" : "err"); };
+  const fill = (s) => {
+    $("#ca").value = s.ca || ""; $("#ticker").value = s.ticker || ""; $("#launch").value = s.launch_url || ""; $("#chart").value = s.chart_url || "";
+    $("#live").innerHTML = s.updated ? `Last published ${new Date(s.updated).toLocaleString()}. <a href="/" target="_blank" rel="noopener">Open the site</a>` : `<a href="/" target="_blank" rel="noopener">Open the site</a>`;
+  };
+  const showPanel = (s) => { $("#login").hidden = true; $("#panel").hidden = false; fill(s); };
+  const showLogin = () => { $("#panel").hidden = true; $("#login").hidden = false; $("#pw").focus(); };
+
+  $("#login").onsubmit = async (e) => {
+    e.preventDefault();
+    try { await api("login", { method: "POST", body: JSON.stringify({ password: $("#pw").value }) }); $("#pw").value = ""; showPanel(await api("site")); }
+    catch (err) { say($("#loginMsg"), err.message); }
+  };
+  $("#panel").onsubmit = async (e) => {
+    e.preventDefault(); $("#save").disabled = true;
+    try {
+      const s = await api("site", { method: "PUT", body: JSON.stringify({ ca: $("#ca").value, ticker: $("#ticker").value, launch_url: $("#launch").value, chart_url: $("#chart").value }) });
+      fill(s); say($("#panelMsg"), "Published.", true);
+    } catch (err) { if (err.status === 401) showLogin(); say($("#panelMsg"), err.message); }
+    $("#save").disabled = false;
+  };
+  $("#out").onclick = async () => { await api("logout", { method: "POST" }).catch(() => {}); showLogin(); };
+  api("site").then(showPanel, showLogin);
+</script>
+</body>
+</html>

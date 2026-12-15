@@ -9,6 +9,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { generateRegistrationOptions, verifyRegistrationResponse, generateAuthenticationOptions, verifyAuthenticationResponse } from "@simplewebauthn/server";
 import { db, DATA, getBlob, kvGet, kvSet, shredBlob } from "./store.ts";
 import { getEntry, listEntries, verifyChain } from "./recorder.ts";
+import { walletTx, walletPaid, onchainState } from "./gateway.ts";
 import { runTool, decideAndRun, toolList, getApproval, issueChallenge, consumeChallenge, listApprovals, openArgs, argsRef } from "./gateway.ts";
 import { createSession, sessionFrom, endSession, sessionCookie, clearCookie, setupCode, setupCodeOk, passkeyCount, rateLimited } from "./auth.ts";
 import { policyText, savePolicy } from "./policy.ts";
@@ -16,6 +17,7 @@ import { sealDue, retryAnchors, listSeals, sealerPubHex, PERIOD_SEC, anchorConfi
 import { verifyReceipt, proofFor } from "./verifier.ts";
 import { handleMessages, mockRespond, mockSSE, replay, PORT } from "./proxy.ts";
 import { PKG_ROOT } from "./paths.ts";
+import { adminEnabled, adminPasswordOk, createAdminSession, adminFrom, endAdminSession, adminCookie, clearAdminCookie, getSite, saveSite } from "./admin.ts";
 import { parseMemories } from "./memory.ts";
 
 const WEB = resolve(process.env.MNEMOS_WEB || join(PKG_ROOT, "web"));
@@ -99,6 +101,7 @@ async function api(req: any, res: any, url: URL) {
   if (p.startsWith("/api/public/")) {
     if (m !== "GET") return json(res, 405, { error: "read only" });
     if (rateLimited("pub:" + clientIp(req), 60)) return json(res, 429, { error: "too many requests, wait a minute" });
+    if (p === "/api/public/site") { const s = getSite(); return json(res, 200, { ca: s.ca, ticker: s.ticker, launch_url: s.launch_url, chart_url: s.chart_url }); }
     if (p === "/api/public/seals") {
       const a = anchorConfig(), chain = verifyChain();
       return json(res, 200, { pubkey: sealerPubHex(), period_sec: PERIOD_SEC, workspace_id: workspaceId, receipts: chain.count, chain_ok: chain.ok,
@@ -142,6 +145,25 @@ async function api(req: any, res: any, url: URL) {
   }
   if (p === "/api/auth/logout" && m === "POST") { endSession(req); res.setHeader("set-cookie", clearCookie(SECURE)); return json(res, 200, { ok: true }); }
 
+  // ---- site admin (password): only edits what the landing page shows ----
+  if (p.startsWith("/api/admin/")) {
+    if (m !== "GET" && req.headers.origin && req.headers.origin !== ORIGIN) return json(res, 403, { error: "cross-site request refused" });
+    if (p === "/api/admin/login" && m === "POST") {
+      const ip = clientIp(req);
+      // a short password: few tries per client, and a cap for everyone together
+      if (rateLimited("admin:" + ip, 5, 15 * 60_000) || rateLimited("admin:all", 30, 60 * 60_000)) return json(res, 429, { error: "Too many tries. Wait 15 minutes." });
+      if (!adminEnabled()) return json(res, 503, { error: "No admin password is set on this server." });
+      if (!adminPasswordOk((await readBody(req)).password)) return json(res, 401, { error: "Wrong password." });
+      res.setHeader("set-cookie", adminCookie(createAdminSession(), SECURE));
+      return json(res, 200, { ok: true });
+    }
+    if (p === "/api/admin/logout" && m === "POST") { endAdminSession(req); res.setHeader("set-cookie", clearAdminCookie(SECURE)); return json(res, 200, { ok: true }); }
+    if (!adminFrom(req)) return json(res, 401, { error: "Sign in to the admin panel." });
+    if (p === "/api/admin/site" && m === "GET") return json(res, 200, getSite());
+    if (p === "/api/admin/site" && m === "PUT") return json(res, 200, saveSite(await readBody(req)));
+    return json(res, 404, { error: "not found" });
+  }
+
   // ---- everything below is the owner's dashboard ----
   const authed = sessionFrom(req);
   const isReg = p === "/api/passkey/register/options" || p === "/api/passkey/register/verify";
@@ -162,8 +184,13 @@ async function api(req: any, res: any, url: URL) {
   if ((mm = p.match(/^\/api\/approvals\/(apr_\w+)$/)) && m === "GET") {
     const a = getApproval(mm[1]);
     if (!a) return json(res, 404, { error: "no such approval" });
-    return json(res, 200, { approval: { ...a, challenge: undefined, expires_in_ms: undefined }, action: detail(a.action_id) });
+    const act: any = detail(a.action_id);
+    if (act?.entry?.tool_name === "pay_onchain") act.onchain = onchainState(a.action_id);
+    return json(res, 200, { approval: { ...a, challenge: undefined, expires_in_ms: undefined }, action: act });
   }
+  // pay_onchain: the exact transaction for the owner's wallet, then the hash it produced
+  if ((mm = p.match(/^\/api\/approvals\/(apr_\w+)\/tx$/)) && m === "GET") return json(res, 200, await walletTx(mm[1]));
+  if ((mm = p.match(/^\/api\/approvals\/(apr_\w+)\/paid$/)) && m === "POST") { const b = await readBody(req); return json(res, 200, await walletPaid(mm[1], String(b.hash || ""))); }
   if ((mm = p.match(/^\/api\/approvals\/(apr_\w+)\/options$/)) && m === "POST") {
     const creds = db.prepare("SELECT id, transports FROM credentials").all() as any[];
     if (!creds.length) return json(res, 409, { error: "No passkey registered yet. Register one on the Passkey page first." });

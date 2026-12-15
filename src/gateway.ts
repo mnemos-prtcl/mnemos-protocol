@@ -9,6 +9,7 @@ import { append, getEntry, type Stored, type Tier } from "./recorder.ts";
 import { canon, commit, hashJson, salt, sha256 } from "./canon.ts";
 import { evaluatePayment, evaluateTool, loadPolicy, type PayArgs, type ToolDef, type ArgType } from "./policy.ts";
 import { parseMemories } from "./memory.ts";
+import { ONCHAIN_TOOL, validateOnchain, evaluateOnchain, buildTx, confirmPayment, executionOf, type OnchainArgs } from "./onchain.ts";
 
 export const APPROVAL_TTL_MS = 5 * 60 * 1000;
 
@@ -82,7 +83,7 @@ export function toolList(): ToolInfo[] {
     vendor: { type: "string", optional: false }, invoice_id: { type: "string", optional: false }, amount: { type: "integer", optional: false },
     bank: { type: "string", optional: false }, account: { type: "string", optional: false } } };
   const defs = loadPolicy().tools;
-  return [builtin, ...Object.entries(defs).map(([name, d]) => ({ name, description: d.description,
+  return [builtin, { ...ONCHAIN_TOOL, args: { ...ONCHAIN_TOOL.args } } as ToolInfo, ...Object.entries(defs).map(([name, d]) => ({ name, description: d.description,
     args: Object.fromEntries(Object.entries(d.args).map(([k, t]) => [k, { type: t, optional: d.optional.includes(k) }])) }))];
 }
 
@@ -107,6 +108,7 @@ export type GenericResult =
 // Any tool call, built in or declared. pay_invoice keeps its own rules and executor.
 export async function runTool(session: string, name: string, rawArgs: unknown): Promise<ToolResult | GenericResult> {
   if (name === "pay_invoice") return callTool(session, name, rawArgs);
+  if (name === "pay_onchain") return proposeOnchain(session, rawArgs);
   const def = loadPolicy().tools[name];
   if (!def) throw new Error(`unknown tool ${name}`);
   const args = validateGeneric(name, def, rawArgs);
@@ -126,6 +128,43 @@ export async function runTool(session: string, name: string, rawArgs: unknown): 
   db.prepare("INSERT INTO approvals(id,action_id,args_hash,status,created) VALUES(?,?,?,?,?)")
     .run(approval_id, stored.entry.action_id, stored.entry.args_hash, "pending", Date.now());
   return { status: "pending_approval", action_id: stored.entry.action_id, tier, approval_id, reasons };
+}
+
+// pay_onchain: always held for a passkey, then paid from the owner's wallet (see onchain.ts).
+function proposeOnchain(session: string, rawArgs: unknown): GenericResult {
+  const args = validateOnchain(rawArgs);
+  const link = findLink(session, "pay_onchain", rawArgs);
+  const { tier, reasons, flags } = evaluateOnchain(args, !!link);
+  const s = salt();
+  const stored = append({
+    kind: "tool_call", session, tool_name: "pay_onchain",
+    memory_snapshot_id: link?.entry.memory_snapshot_id ?? null, prompt_hash: link?.entry.prompt_hash ?? null,
+    model_id: link?.entry.model_id ?? null, params: link?.entry.params ?? null,
+    args_hash: commit(args, s), risk_tier: tier, reasons,
+    links: { ...(link ? { llm_call: link.entry.action_id } : {}) },
+  });
+  putBlob(argsRef(stored.entry.action_id), { salt: s, args, flags, account_source: null });
+  const approval_id = "apr_" + randomBytes(6).toString("hex");
+  db.prepare("INSERT INTO approvals(id,action_id,args_hash,status,created) VALUES(?,?,?,?,?)")
+    .run(approval_id, stored.entry.action_id, stored.entry.args_hash, "pending", Date.now());
+  return { status: "pending_approval", action_id: stored.entry.action_id, tier, approval_id, reasons };
+}
+
+// The approved, still unpaid on-chain payment behind an approval, its args re-checked against the receipt.
+function approvedOnchain(approvalId: string): { a: any; args: OnchainArgs } {
+  const a = getApproval(approvalId);
+  if (!a) throw new Error("no such approval");
+  const st = getEntry(a.action_id);
+  if (st?.entry.tool_name !== "pay_onchain") throw new Error("this approval is not an on-chain payment");
+  if (a.status !== "approved") throw new Error(`approval is ${a.status}, approve it with your passkey first`);
+  if (a.args_hash !== st.entry.args_hash) throw new Error("approved args differ from the action's args");
+  return { a, args: openArgs(a.action_id).args as unknown as OnchainArgs };
+}
+export const walletTx = async (approvalId: string) => { const { a, args } = approvedOnchain(approvalId); if (executionOf(a.action_id)) throw new Error("already paid"); return buildTx(args); };
+export const walletPaid = async (approvalId: string, hash: string) => { const { a, args } = approvedOnchain(approvalId); return confirmPayment(a.action_id, a.id, hash, args); };
+export function onchainState(actionId: string) {
+  if (!executionOf(actionId)) return { paid: false };
+  return { paid: true, ...(getBlob("result_" + actionId) || {}) };
 }
 
 // Webhooks are signed so the receiver can check the call came from this Mnemos:
@@ -241,6 +280,7 @@ export function decide(approvalId: string, decision: "approved" | "rejected", pr
 export async function decideAndRun(approvalId: string, decision: "approved" | "rejected", proof: { credential_id: string | null; assertion: unknown }) {
   const out: any = decide(approvalId, decision, proof);
   const a = getApproval(approvalId), st = getEntry(a.action_id)!;
+  if (decision === "approved" && st.entry.tool_name === "pay_onchain") { out.wallet = true; return out; }
   if (decision === "approved" && st.entry.tool_name !== "pay_invoice") {
     try { out.result = await executeGeneric(a.action_id, approvalId); }
     catch (e: any) { out.error = "Approved, but running the tool failed: " + e.message; }

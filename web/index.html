@@ -84,6 +84,7 @@
     .ca-copy { flex: none; border: 0; border-radius: 99px; padding: .45em 1em; background: #fff; color: #17191c; font: 600 1em "Inter", sans-serif; cursor: pointer; transition: transform .2s; }
     .ca-copy:hover:not(:disabled) { transform: translateY(-1px); }
     .ca-copy:disabled { opacity: .55; cursor: default; }
+    .ca-link { text-decoration: none; display: inline-flex; align-items: center; }
     .ca-copy:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
     .rec i { width: .7em; height: .7em; border-radius: 50%; background: #ff4d4f; box-shadow: 0 0 8px #ff4d4f; animation: blink 1.6s ease-in-out infinite; }
     .rec span { opacity: .82; }
@@ -444,17 +445,25 @@
   </main>
 
   <script>
-      // ---- contract address bar: set CA to the Pons token address after launch ----
+      // ---- contract address bar: the CA comes from the admin panel (/admin/) through /api/public/site ----
       (() => {
-        const CA = "";
-        const v = document.getElementById("ca-v"), b = document.getElementById("ca-copy");
-        if (!/^0x[0-9a-fA-F]{40}$/.test(CA)) return;
-        v.textContent = CA; v.title = CA; b.disabled = false;
+        const v = document.getElementById("ca-v"), b = document.getElementById("ca-copy"), bar = document.getElementById("ca");
+        let CA = "";
         b.addEventListener("click", async () => {
+          if (!CA) return;
           try { await navigator.clipboard.writeText(CA); }
           catch { const r = document.createRange(); r.selectNodeContents(v); const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r); document.execCommand("copy"); sel.removeAllRanges(); }
           b.textContent = "Copied"; setTimeout(() => (b.textContent = "Copy"), 1600);
         });
+        fetch("/api/public/site").then((r) => (r.ok ? r.json() : null)).then((s) => {
+          if (!s || !/^0x[0-9a-fA-F]{40}$/.test(s.ca || "")) return;
+          CA = s.ca; v.textContent = CA; v.title = CA; b.disabled = false;
+          for (const [href, label] of [[s.launch_url, "Buy"], [s.chart_url, "Chart"]]) {
+            if (!/^https:\/\//.test(href || "")) continue;
+            const l = document.createElement("a"); l.className = "ca-copy ca-link"; l.href = href; l.target = "_blank"; l.rel = "noopener"; l.textContent = label;
+            bar.appendChild(l);
+          }
+        }).catch(() => {});
       })();
 
     (() => {

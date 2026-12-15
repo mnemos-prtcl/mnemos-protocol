@@ -16,7 +16,7 @@ fs.mkdirSync(out, { recursive: true });
 fs.writeFileSync(path.join(out, "index.html"), h);
 fs.mkdirSync(path.join(out, "seals"), { recursive: true });
 fs.copyFileSync(path.join(here, "seals", "index.html"), path.join(out, "seals", "index.html"));
-const files = new Set(["favicon.png", "img/logo-96.png", ...h.match(/img\/[A-Za-z0-9_./-]+\.(png|jpg|svg|webp)/g)]);
+const files = new Set(["favicon.png", "img/logo-96.png", "img/avatar.png", "img/avatar.jpg", ...h.match(/img\/[A-Za-z0-9_./-]+\.(png|jpg|svg|webp)/g)]);
 for (const f of files) {
   fs.mkdirSync(path.join(out, path.dirname(f)), { recursive: true });
   fs.copyFileSync(path.join(here, f), path.join(out, f));
